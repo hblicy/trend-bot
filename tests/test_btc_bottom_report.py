@@ -75,13 +75,14 @@ class BottomReportDataTests(unittest.TestCase):
     def test_formats_complete_report_with_closed_candles_and_consistent_chain_snapshot(self):
         report = self.build_report()
         for value in (
-            "2026-11-30", "2026-11-29", "59,348.00", "-0.69%", "11 (Extreme Fear)",
-            "AHR999", "Pi Cycle", "52,150.00", "70,000.00", "200WMA",
-            "50,000.00", "MVRV 1.12", "+12.00%", "底部评分 3/5", "顶部评分 0/5",
-            "Pi Cycle Top",
+            "BTC 底部指标日报 2026-11-30", "2026-11-29", "59,348.00", "-0.69%", "11 (Extreme Fear)",
+            "AHR999", "Pi Cycle Bottom", "52,150.00", "70,000.00", "200WMA",
+            "50,000.00", "MVRV 1.12", "+12.00%", "底部评分 3/5",
         ):
             with self.subTest(value=value):
                 self.assertIn(value, report)
+        self.assertNotIn("顶部", report)
+        self.assertNotIn("Pi Cycle Top", report)
 
     def test_waits_for_target_chain_date_and_completion_marker(self):
         from btc_bottom_report import BottomDataUnavailable
@@ -194,6 +195,9 @@ class BottomReportDataTests(unittest.TestCase):
     def test_pi_cycle_top_scores_only_on_the_closed_day_of_the_upward_cross(self):
         for row in self.daily:
             row[4] = "128"
+        self.fear.update(value="76", value_classification="Extreme Greed")
+        self.ticker["lastPrice"] = "245000"
+        self.chain["CapMVRVCur"] = "3.0"
         # With the other closes at 128, an isolated close of 38978 gives both lines at 478.
         for previous, latest, crossed in (
             (128, 128, False),
@@ -208,8 +212,11 @@ class BottomReportDataTests(unittest.TestCase):
                 report = self.build_report()
                 signal = "✅" if crossed else "❌"
                 self.assertIn(f"{signal} Pi Cycle Top 上穿", report)
+                if previous == 38979 and latest == 38979:
+                    self.assertIn("快线已高于慢线", report)
+                    self.assertIn("顶部评分 4/5", report)
 
-    def test_scores_top_and_bottom_independently_in_one_report(self):
+    def test_shows_only_top_when_only_top_scores(self):
         for row in self.daily:
             row[4] = "128"
         self.daily[-2][4] = "38979"
@@ -218,9 +225,58 @@ class BottomReportDataTests(unittest.TestCase):
         self.chain["CapMVRVCur"] = "3.0"
 
         report = self.build_report()
-        self.assertIn("底部评分 0/5", report)
+        self.assertIn("BTC 顶部指标日报 2026-11-30", report)
         self.assertIn("顶部评分 5/5", report)
+        self.assertNotIn("底部", report)
+        self.assertNotIn("Pi Cycle Bottom", report)
         self.assertEqual([key for _, key, _ in self.http_calls], ["asset-metrics", "fng", "1d", "1w", "24hr"])
+
+    def test_shows_only_higher_scoring_side_when_both_score(self):
+        self.fear.update(value="76", value_classification="Extreme Greed")
+        for spot, mvrv, expected, hidden in (
+            ("59348", "1.8", "底部", "顶部"),
+            ("245000", "1.7", "顶部", "底部"),
+        ):
+            with self.subTest(spot=spot, mvrv=mvrv):
+                self.ticker["lastPrice"] = spot
+                self.chain["CapMVRVCur"] = mvrv
+                report = self.build_report()
+                self.assertIn(f"BTC {expected}指标日报", report)
+                self.assertIn(f"{expected}评分 2/5", report)
+                self.assertNotIn(hidden, report)
+
+    def test_tied_nonzero_scores_use_the_unrounded_mvrv_boundary(self):
+        self.fear.update(value="76", value_classification="Extreme Greed")
+        self.ticker["lastPrice"] = "80000"
+        for mvrv, expected, hidden in (
+            ("1.7999", "底部", "顶部"),
+            ("1.8", "顶部", "底部"),
+            ("1.8001", "顶部", "底部"),
+        ):
+            with self.subTest(mvrv=mvrv):
+                self.chain["CapMVRVCur"] = mvrv
+                report = self.build_report()
+                self.assertIn(f"BTC {expected}指标日报", report)
+                self.assertIn(f"{expected}评分 1/5", report)
+                self.assertNotIn(hidden, report)
+
+    def test_neutral_report_contains_snapshot_and_one_summary_line(self):
+        for row in self.daily:
+            row[4] = "100000"
+        self.fear.update(value="50", value_classification="Neutral")
+        self.ticker["lastPrice"] = "80000"
+        self.chain["CapMVRVCur"] = "1.8"
+
+        report = self.build_report()
+        for value in (
+            "BTC 指标日报 2026-11-30", "80,000.00", "50 (Neutral)", "AHR999",
+            "200WMA", "Realized Price", "当前处于中性区间（底部 0/5｜顶部 0/5），暂未触发顶底信号",
+        ):
+            with self.subTest(value=value):
+                self.assertIn(value, report)
+        self.assertNotIn("Pi Cycle", report)
+        self.assertNotIn("✅", report)
+        self.assertNotIn("❌", report)
 
     def test_waits_for_previous_utc_day_and_latest_closed_week(self):
         from btc_bottom_report import BottomDataUnavailable
@@ -258,10 +314,10 @@ class BottomReportScheduleTests(unittest.TestCase):
     def test_checks_from_1015_retries_in_ten_minute_slots_and_survives_restart(self):
         from btc_bottom_report import BottomDataUnavailable
 
-        combined_report = "BTC 顶部与底部指标日报\n底部评分 3/5\n顶部评分 0/5"
+        report = "BTC 底部指标日报\n底部评分 3/5"
         with (
             patch.object(td, "build_btc_bottom_report", side_effect=[
-                BottomDataUnavailable("链上数据待更新"), combined_report,
+                BottomDataUnavailable("链上数据待更新"), report,
             ]) as build,
             patch.object(td.requests, "post", return_value=Mock(json=Mock(return_value={"errcode": 0}))) as post,
         ):
@@ -275,7 +331,7 @@ class BottomReportScheduleTests(unittest.TestCase):
             self.assertFalse(self.run_check(17, 35))
             self.assertEqual(build.call_count, 2)
             post.assert_called_once()
-            self.assertEqual(post.call_args.kwargs["json"]["text"]["content"], combined_report)
+            self.assertEqual(post.call_args.kwargs["json"]["text"]["content"], report)
 
     def test_next_beijing_day_can_send_a_new_report(self):
         response = Mock(json=Mock(return_value={"errcode": 0}))

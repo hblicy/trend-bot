@@ -66,7 +66,7 @@ def _closed_prices(session, interval, period_ms, latest_open_ms, cutoff_ms, *, l
 
 
 def build_btc_bottom_report(report_date):
-    """Build the combined BTC top and bottom report for a Beijing date."""
+    """Build the BTC indicator report for a Beijing date."""
     with requests.Session() as session:
         return _build_btc_bottom_report(session, report_date)
 
@@ -136,7 +136,6 @@ def _build_btc_bottom_report(session, report_date):
     weight = 2 / 151
     for close in daily[1:]:
         pi_fast += weight * (close - pi_fast)
-    pi_gap = 1 - pi_slow / pi_fast
     pi_top_fast = fmean(daily[-111:])
     pi_top_slow = 2 * fmean(daily[-350:])
     pi_top_crossed = (
@@ -153,26 +152,42 @@ def _build_btc_bottom_report(session, report_date):
     weekly_deviation = spot / weekly_ma - 1
     bottom_flags = _bottom_signal_flags(fear_label, ahr999, spot, weekly_ma, mvrv, pi_fast, pi_slow)
     top_flags = _top_signal_flags(fear_value, ahr999, spot, weekly_ma, mvrv, pi_top_crossed)
-    bottom_checks = [f"{'✅' if matched else '❌'} {label}" for label, matched in bottom_flags]
-    top_checks = [f"{'✅' if matched else '❌'} {label}" for label, matched in top_flags]
+    bottom_score = sum(matched for _, matched in bottom_flags)
+    top_score = sum(matched for _, matched in top_flags)
+
+    if bottom_score == top_score == 0:
+        title = "BTC 指标日报"
+        signal_lines = ["当前处于中性区间（底部 0/5｜顶部 0/5），暂未触发顶底信号"]
+    else:
+        if bottom_score > top_score or (bottom_score == top_score and mvrv < 1.8):
+            side, flags, score = "底部", bottom_flags, bottom_score
+            pi_gap = 1 - pi_slow / pi_fast
+            pi_cycle = f"🔄 Pi Cycle Bottom 慢线 {pi_slow:,.2f} / 快线 {pi_fast:,.2f} / gap {pi_gap:.1%}"
+        else:
+            side, flags, score = "顶部", top_flags, top_score
+            pi_cycle = (
+                f"🔄 Pi Cycle Top 111 日 SMA {pi_top_fast:,.2f} / "
+                f"2 × 350 日 SMA {pi_top_slow:,.2f}（比值 {pi_top_fast / pi_top_slow:.4f}）"
+            )
+            if pi_top_fast > pi_top_slow:
+                pi_cycle += "，快线已高于慢线"
+
+        title = f"BTC {side}指标日报"
+        signal_lines = [
+            pi_cycle,
+            *(f"{'✅' if matched else '❌'} {label}" for label, matched in flags),
+            f"{side}评分 {score}/5",
+        ]
 
     return "\n".join([
-        f"📊 BTC 顶部与底部指标日报 {report_date}",
+        f"📊 {title} {report_date}",
         f"日线与链上数据 {market_day} UTC",
         "",
         f"💰 现价 {spot:,.2f} USDT（24h {change:+.2f}%）",
         f"😱 恐慌贪婪 {fear_value:.0f} ({fear_label})｜Alternative.me",
         f"📈 AHR999（本地估算）{ahr999:.4f}",
-        f"🔄 Pi Cycle Bottom 慢线 {pi_slow:,.2f} / 快线 {pi_fast:,.2f} / gap {pi_gap:.1%}",
         f"📉 200WMA {weekly_ma:,.2f} USDT（现价偏离 {weekly_deviation:+.2%}）",
         f"🏦 Realized Price ${realized_price:,.2f} / MVRV {mvrv:.2f} / 日收价偏离 {mvrv - 1:+.2%}",
         "",
-        "底部信号",
-        *bottom_checks,
-        f"底部评分 {sum(matched for _, matched in bottom_flags)}/5",
-        "",
-        "顶部信号",
-        f"🔄 Pi Cycle Top 111 日 SMA {pi_top_fast:,.2f} / 2 × 350 日 SMA {pi_top_slow:,.2f}（比值 {pi_top_fast / pi_top_slow:.4f}）",
-        *top_checks,
-        f"顶部评分 {sum(matched for _, matched in top_flags)}/5",
+        *signal_lines,
     ])
