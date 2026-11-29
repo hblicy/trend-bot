@@ -350,6 +350,28 @@ class BottomReportScheduleTests(unittest.TestCase):
             messages = [call.kwargs["json"]["text"]["content"] for call in post.call_args_list]
             self.assertEqual(messages, [buy_report, "底部评分 5/5", "底部评分 4/5", buy_report])
 
+    def test_bottom_five_reminder_does_not_repeat_after_a_missed_report_and_restart(self):
+        from btc_bottom_report import BottomDataUnavailable
+
+        five = BtcBottomReport("底部评分 5/5", bottom_score=5, top_score=0)
+        missed = REPORT_DATE + datetime.timedelta(days=1)
+        resumed = REPORT_DATE + datetime.timedelta(days=2)
+        response = Mock(json=Mock(return_value={"errcode": 0}))
+        with (
+            patch.object(td, "prepare_btc_bottom_report", side_effect=[
+                five, BottomDataUnavailable("链上日结未完成"), five,
+            ]),
+            patch.object(td.requests, "post", return_value=response) as post,
+        ):
+            self.assertTrue(self.run_check(10, 15))
+            self.assertFalse(self.run_check(23, 55, missed))
+            td.market_phase_states = td.load_market_phase_states()
+            td._btc_bottom_report_attempt = None
+            with patch.object(td, "save_market_phase_states", return_value=True):
+                self.assertTrue(self.run_check(10, 15, resumed))
+            messages = [call.kwargs["json"]["text"]["content"] for call in post.call_args_list]
+            self.assertEqual(messages, ["底部评分 5/5\n操作提醒 买入 1000 U", "底部评分 5/5"])
+
     def test_checks_from_1015_retries_in_ten_minute_slots_and_survives_restart(self):
         from btc_bottom_report import BottomDataUnavailable
 

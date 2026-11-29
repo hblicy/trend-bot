@@ -1453,10 +1453,10 @@ def _run_due_btc_bottom_report(now_tz):
     _btc_bottom_report_attempt = slot
 
     delivery_dates = _report_delivery_dates()
-    if delivery_dates.get(_BTC_BOTTOM_DELIVERY_KEY) == report_day:
+    last_sent = delivery_dates.get(_BTC_BOTTOM_DELIVERY_KEY)
+    if last_sent == report_day:
         return False
-    yesterday = (report_date - datetime.timedelta(days=1)).isoformat()
-    bottom_five_yesterday = delivery_dates.get(_BTC_BOTTOM_FIVE_KEY) == yesterday
+    bottom_five_previous = last_sent is not None and delivery_dates.get(_BTC_BOTTOM_FIVE_KEY) == last_sent
 
     try:
         report = prepare_btc_bottom_report(report_date)
@@ -1464,7 +1464,7 @@ def _run_due_btc_bottom_report(now_tz):
         logger.warning("BTC 顶底指标日报 %s 暂缓推送，下一时段重试：%s", report_day, exc)
         return False
 
-    text = report.notification_text(bottom_five_yesterday=bottom_five_yesterday)
+    text = report.notification_text(bottom_five_yesterday=bottom_five_previous)
     # Webhook 没有幂等键，先保存当天发送记录，防止回执丢失后重启重复投递。
     deliveries = market_phase_states.setdefault(_REPORT_DELIVERIES_KEY, {})
     reservation = {_BTC_BOTTOM_DELIVERY_KEY: report_day}
