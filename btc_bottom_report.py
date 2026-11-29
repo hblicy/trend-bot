@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from math import exp, isfinite, log, log10
 from statistics import fmean
@@ -13,6 +14,20 @@ _DAY_MS = 86_400_000
 
 class BottomDataUnavailable(ValueError):
     """A required source is stale or has incomplete data for the report."""
+
+
+@dataclass(frozen=True)
+class BtcBottomReport:
+    text: str
+    bottom_score: int
+    top_score: int
+
+    def notification_text(self, *, bottom_five_yesterday=False):
+        if self.bottom_score == 5 and not bottom_five_yesterday:
+            return f"{self.text}\n操作提醒 买入 1000 U"
+        if self.top_score == 4:
+            return f"{self.text}\n操作提醒 全部卖出"
+        return self.text
 
 
 def _get_json(session, url, params):
@@ -65,8 +80,13 @@ def _closed_prices(session, interval, period_ms, latest_open_ms, cutoff_ms, *, l
     return [_number(row[4], f"Binance {interval} 收盘价", positive=True) for row in closed]
 
 
-def build_btc_bottom_report(report_date):
+def build_btc_bottom_report(report_date, *, bottom_five_yesterday=False):
     """Build the BTC indicator report for a Beijing date."""
+    report = prepare_btc_bottom_report(report_date)
+    return report.notification_text(bottom_five_yesterday=bottom_five_yesterday)
+
+
+def prepare_btc_bottom_report(report_date):
     with requests.Session() as session:
         return _build_btc_bottom_report(session, report_date)
 
@@ -179,7 +199,7 @@ def _build_btc_bottom_report(session, report_date):
             f"{side}评分 {score}/5",
         ]
 
-    return "\n".join([
+    text = "\n".join([
         f"📊 {title} {report_date}",
         f"日线与链上数据 {market_day} UTC",
         "",
@@ -191,3 +211,4 @@ def _build_btc_bottom_report(session, report_date):
         "",
         *signal_lines,
     ])
+    return BtcBottomReport(text, bottom_score=bottom_score, top_score=top_score)
