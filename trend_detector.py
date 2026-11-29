@@ -30,7 +30,7 @@ import os
 import tempfile
 from ssl import SSLCertVerificationError
 from urllib3.exceptions import MaxRetryError, NewConnectionError, SSLError as Urllib3SSLError
-from btc_bottom_report import BottomDataUnavailable, build_btc_bottom_report
+from btc_bottom_report import BottomDataUnavailable, prepare_btc_bottom_report
 from indicators import calculate_indicators as _calculate_indicators
 
 # 公开别名，供 backtest.py 等外部模块调用
@@ -1393,6 +1393,7 @@ def send_third_report():
 _REPORT_DELIVERIES_KEY = '_report_deliveries'
 _report_delivery_pending_write = False
 _BTC_BOTTOM_DELIVERY_KEY = 'btc_bottom'
+_BTC_BOTTOM_FIVE_KEY = 'btc_bottom_five'
 _btc_bottom_report_attempt = None
 
 
@@ -1436,7 +1437,7 @@ def _run_due_report(now_tz, report_hours, grace_minutes):
 
 
 def _run_due_btc_bottom_report(now_tz):
-    """按北京时间和配置的检查间隔处理当天的 BTC 底部指标日报。"""
+    """按北京时间和配置的检查间隔处理当天的 BTC 顶底指标日报。"""
     global _btc_bottom_report_attempt, _report_delivery_pending_write
     now_beijing = now_tz.astimezone(ZoneInfo("Asia/Shanghai"))
     minute = now_beijing.hour * 60 + now_beijing.minute
@@ -1451,42 +1452,47 @@ def _run_due_btc_bottom_report(now_tz):
         return False
     _btc_bottom_report_attempt = slot
 
-    previous_day = _report_delivery_dates().get(_BTC_BOTTOM_DELIVERY_KEY)
-    if previous_day == report_day:
+    delivery_dates = _report_delivery_dates()
+    last_sent = delivery_dates.get(_BTC_BOTTOM_DELIVERY_KEY)
+    if last_sent == report_day:
         return False
+    bottom_five_previous = last_sent is not None and delivery_dates.get(_BTC_BOTTOM_FIVE_KEY) == last_sent
 
     try:
-        text = build_btc_bottom_report(report_date)
+        report = prepare_btc_bottom_report(report_date)
     except (BottomDataUnavailable, requests.RequestException) as exc:
-        logger.warning("BTC 底部指标日报 %s 暂缓推送，下一时段重试：%s", report_day, exc)
+        logger.warning("BTC 顶底指标日报 %s 暂缓推送，下一时段重试：%s", report_day, exc)
         return False
 
+    text = report.notification_text(bottom_five_yesterday=bottom_five_previous)
     # Webhook 没有幂等键，先保存当天发送记录，防止回执丢失后重启重复投递。
     deliveries = market_phase_states.setdefault(_REPORT_DELIVERIES_KEY, {})
-    had_previous_day = _BTC_BOTTOM_DELIVERY_KEY in deliveries
-    deliveries[_BTC_BOTTOM_DELIVERY_KEY] = report_day
+    reservation = {_BTC_BOTTOM_DELIVERY_KEY: report_day}
+    if report.bottom_score == 5:
+        reservation[_BTC_BOTTOM_FIVE_KEY] = report_day
+    previous_records = {key: deliveries[key] for key in reservation if key in deliveries}
+    deliveries.update(reservation)
     reservation_saved = save_market_phase_states(market_phase_states)
     if reservation_saved:
         result = _post_wechat_notification(text)
         if result is True:
-            logger.info("BTC 底部指标日报 %s 已发送", report_day)
+            logger.info("BTC 顶底指标日报 %s 已发送", report_day)
             return True
         if result is None:
-            logger.error("BTC 底部指标日报 %s 送达结果未知，保留当天发送记录", report_day)
+            logger.error("BTC 顶底指标日报 %s 送达结果未知，保留当天发送记录", report_day)
             return False
 
-    if had_previous_day:
-        deliveries[_BTC_BOTTOM_DELIVERY_KEY] = previous_day
-    else:
-        del deliveries[_BTC_BOTTOM_DELIVERY_KEY]
+    for key in reservation:
+        del deliveries[key]
+    deliveries.update(previous_records)
     if not reservation_saved:
-        logger.warning("BTC 底部指标日报 %s 去重记录保存失败，下一时段重试", report_day)
+        logger.warning("BTC 顶底指标日报 %s 去重记录保存失败，下一时段重试", report_day)
         return False
 
     _report_delivery_pending_write = not save_market_phase_states(market_phase_states)
     if _report_delivery_pending_write:
-        logger.error("BTC 底部指标日报 %s 去重记录回滚落盘失败，下次调度补写", report_day)
-    logger.warning("BTC 底部指标日报 %s 未送达，下一时段重试", report_day)
+        logger.error("BTC 顶底指标日报 %s 去重记录回滚落盘失败，下次调度补写", report_day)
+    logger.warning("BTC 顶底指标日报 %s 未送达，下一时段重试", report_day)
     return False
 
 
@@ -1508,7 +1514,7 @@ def main():
             THIRD_REPORT_HOUR, REPORT_MINUTE,
         )
         logger.info(
-            "BTC 底部指标日报每天北京时间 %02d:%02d 开始检查，每 %d 分钟重试",
+            "BTC 顶底指标日报每天北京时间 %02d:%02d 开始检查，每 %d 分钟重试",
             BTC_BOTTOM_REPORT_HOUR, BTC_BOTTOM_REPORT_MINUTE, BTC_BOTTOM_REPORT_RETRY_MINUTES,
         )
         logger.info(f"趋势变化告警: {'已启用' if ENABLE_TREND_CHANGE_ALERT else '未启用'}")
@@ -1536,7 +1542,7 @@ def main():
             try:
                 _run_due_btc_bottom_report(now)
             except Exception:
-                logger.exception("BTC 底部指标日报调度失败")
+                logger.exception("BTC 顶底指标日报调度失败")
 
         # 先注册报告检查，run_pending 时优先于监控任务
         schedule.every(1).minutes.do(_check_report_schedule)
