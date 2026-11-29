@@ -46,6 +46,7 @@ class BottomReportDataTests(unittest.TestCase):
         }
         self.daily = candles(self.boundary_ms, DAY_MS, 471)
         self.weekly = candles(self.boundary_ms, 7 * DAY_MS, 200)
+        self.ticker = {"lastPrice": "59348", "priceChangePercent": "-0.69"}
         self.http_calls = []
 
     def build_report(self, invalid_json_from=None):
@@ -58,7 +59,7 @@ class BottomReportDataTests(unittest.TestCase):
             "fng": {"data": [self.fear]},
             "1d": self.daily,
             "1w": self.weekly,
-            "24hr": {"lastPrice": "59348", "priceChangePercent": "-0.69"},
+            "24hr": self.ticker,
         }
 
         def request(session, method, url, *, params, timeout, **kwargs):
@@ -76,7 +77,8 @@ class BottomReportDataTests(unittest.TestCase):
         for value in (
             "2026-11-30", "2026-11-29", "59,348.00", "-0.69%", "11 (Extreme Fear)",
             "AHR999", "Pi Cycle", "52,150.00", "70,000.00", "200WMA",
-            "50,000.00", "MVRV 1.12", "+12.00%", "3/5",
+            "50,000.00", "MVRV 1.12", "+12.00%", "底部评分 3/5", "顶部评分 0/5",
+            "Pi Cycle Top",
         ):
             with self.subTest(value=value):
                 self.assertIn(value, report)
@@ -172,6 +174,54 @@ class BottomReportDataTests(unittest.TestCase):
                 flags = _bottom_signal_flags(*args)
                 self.assertEqual([flag for _, flag in flags], [i == label_index and matched for i in range(5)])
 
+    def test_top_signals_score_each_configured_threshold_once(self):
+        from btc_bottom_report import _top_signal_flags
+
+        below = (75, 3.9999, 349.99, 100, 2.9999, False)
+        self.assertFalse(any(matched for _, matched in _top_signal_flags(*below)))
+        for index, signal, value in (
+            (0, 0, 76),
+            (1, 1, 4),
+            (2, 2, 350),
+            (4, 3, 3),
+            (5, 4, True),
+        ):
+            with self.subTest(index=index):
+                args = (*below[:index], value, *below[index + 1:])
+                flags = _top_signal_flags(*args)
+                self.assertEqual([matched for _, matched in flags], [i == signal for i in range(5)])
+
+    def test_pi_cycle_top_scores_only_on_the_closed_day_of_the_upward_cross(self):
+        for row in self.daily:
+            row[4] = "128"
+        # With the other closes at 128, an isolated close of 38978 gives both lines at 478.
+        for previous, latest, crossed in (
+            (128, 128, False),
+            (128, 38978, False),
+            (128, 38979, True),
+            (38978, 129, True),
+            (38979, 38979, False),
+        ):
+            with self.subTest(previous=previous, latest=latest):
+                self.daily[-3][4] = str(previous)
+                self.daily[-2][4] = str(latest)
+                report = self.build_report()
+                signal = "✅" if crossed else "❌"
+                self.assertIn(f"{signal} Pi Cycle Top 上穿", report)
+
+    def test_scores_top_and_bottom_independently_in_one_report(self):
+        for row in self.daily:
+            row[4] = "128"
+        self.daily[-2][4] = "38979"
+        self.fear.update(value="76", value_classification="Extreme Greed")
+        self.ticker["lastPrice"] = "245000"
+        self.chain["CapMVRVCur"] = "3.0"
+
+        report = self.build_report()
+        self.assertIn("底部评分 0/5", report)
+        self.assertIn("顶部评分 5/5", report)
+        self.assertEqual([key for _, key, _ in self.http_calls], ["asset-metrics", "fng", "1d", "1w", "24hr"])
+
     def test_waits_for_previous_utc_day_and_latest_closed_week(self):
         from btc_bottom_report import BottomDataUnavailable
 
@@ -208,9 +258,10 @@ class BottomReportScheduleTests(unittest.TestCase):
     def test_checks_from_1015_retries_in_ten_minute_slots_and_survives_restart(self):
         from btc_bottom_report import BottomDataUnavailable
 
+        combined_report = "BTC 顶部与底部指标日报\n底部评分 3/5\n顶部评分 0/5"
         with (
             patch.object(td, "build_btc_bottom_report", side_effect=[
-                BottomDataUnavailable("链上数据待更新"), "BTC 底部指标日报",
+                BottomDataUnavailable("链上数据待更新"), combined_report,
             ]) as build,
             patch.object(td.requests, "post", return_value=Mock(json=Mock(return_value={"errcode": 0}))) as post,
         ):
@@ -224,7 +275,7 @@ class BottomReportScheduleTests(unittest.TestCase):
             self.assertFalse(self.run_check(17, 35))
             self.assertEqual(build.call_count, 2)
             post.assert_called_once()
-            self.assertEqual(post.call_args.kwargs["json"]["text"]["content"], "BTC 底部指标日报")
+            self.assertEqual(post.call_args.kwargs["json"]["text"]["content"], combined_report)
 
     def test_next_beijing_day_can_send_a_new_report(self):
         response = Mock(json=Mock(return_value={"errcode": 0}))
@@ -302,6 +353,7 @@ class BottomReportScheduleTests(unittest.TestCase):
         delivered = Mock(json=Mock(return_value={"errcode": 0}))
         with (
             patch.object(td, "build_btc_bottom_report", return_value="日报"),
+            patch.object(td, "save_market_phase_states", return_value=True),
             patch.object(td.requests, "post", side_effect=[rejected, delivered]) as post,
         ):
             self.assertFalse(self.run_check(10, 15))

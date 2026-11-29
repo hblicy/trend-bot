@@ -24,7 +24,9 @@
 
 ### 3. 智能告警
 - **定时报告**：每日 08:01、16:01、00:01（Asia/Shanghai）开始检查并发送全市场趋势报告。最新已收盘的主周期和快周期 K 线齐备后发送。数据缺失、分析失败或 Webhook 发送失败时，在宽限窗口内重试。成功送达的时段会写入市场阶段状态文件，供重启时去重。
-- **BTC 底部指标日报**：默认北京时间每日 10:15 开始检查，每 10 分钟重试至当日结束，时段在 `config.py` 设置。Binance 已收盘的日线和周线、Alternative.me 当天恐慌指数、Coin Metrics 对应 UTC 日的链上日结齐备后，当天通过企业微信推送一次。日报包含现价与 24 小时涨跌、AHR999、Pi Cycle Bottom、200WMA、Realized Price 和 MVRV。评分对极度恐慌、AHR999 低于 0.45、现价不高于 200WMA、链上 MVRV 不高于 1、Pi Cycle 快线不高于慢线各计 1 分。明确未发送时重试，回执不明时保留当天发送记录，避免重复投递。
+- **BTC 顶部与底部指标日报** 默认北京时间每日 10:15 开始检查，每 10 分钟重试至当日结束，时段在 `config.py` 设置。Binance 已收盘的日线和周线、Alternative.me 当天恐慌指数、Coin Metrics 对应 UTC 日的链上日结齐备后，当天通过企业微信推送一条日报。明确未发送时重试，回执不明时保留当天发送记录，避免重复投递。
+  - **底部评分** 极度恐慌、AHR999 < 0.45、现价 ≤ 200WMA、链上 MVRV ≤ 1、Pi Cycle Bottom 快线不高于慢线各计 1 分。
+  - **顶部评分** 恐慌贪婪指数 ≥ 76、AHR999 ≥ 4、现价 ≥ 3.5 × 200WMA、链上 MVRV ≥ 3.0、Pi Cycle Top 的 111 日 SMA 上穿 2 × 350 日 SMA，各计 1 分。Pi Cycle Top 仅在最新已收盘日线发生上穿时计分。
 - **实时告警**：当检测到趋势发生实质性反转（需满足确认次数）时，立即触发 Webhook 告警。
 - **趋势状态持久化**：趋势状态自动保存到 `trend_states.json`，重启后不丢失基线。
 - **通知渠道**：默认支持企业微信 (WeChat Work)。
@@ -134,7 +136,7 @@ python backtest.py
 ```
 trend-bot_v1.2/
 ├── trend_detector.py     # 主程序，核心循环与状态管理
-├── btc_bottom_report.py  # BTC 底部指标日报取数与计算
+├── btc_bottom_report.py  # BTC 顶部与底部指标日报取数与计算
 ├── config.py             # 配置文件（从 .env 加载敏感信息）
 ├── indicators.py         # 技术指标计算库
 ├── signals.py            # 市场微结构信号检测
