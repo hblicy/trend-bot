@@ -28,6 +28,8 @@ from zoneinfo import ZoneInfo
 import json
 import os
 import tempfile
+from ssl import SSLCertVerificationError
+from urllib3.exceptions import MaxRetryError, NewConnectionError, SSLError as Urllib3SSLError
 from btc_bottom_report import BottomDataUnavailable, build_btc_bottom_report
 from indicators import calculate_indicators as _calculate_indicators
 
@@ -567,6 +569,20 @@ def send_wechat_notification(text):
     return _post_wechat_notification(text) is True
 
 
+def _wechat_failed_before_send(exc):
+    if isinstance(exc, (
+        requests.ConnectTimeout, requests.exceptions.ProxyError, requests.exceptions.InvalidURL,
+        requests.exceptions.InvalidSchema, requests.exceptions.MissingSchema, requests.exceptions.URLRequired,
+    )):
+        return True
+    cause = exc.args[0] if exc.args else None
+    if isinstance(cause, MaxRetryError):
+        cause = cause.reason
+    if isinstance(cause, Urllib3SSLError) and cause.args:
+        cause = cause.args[0]
+    return isinstance(cause, (NewConnectionError, SSLCertVerificationError))
+
+
 def _post_wechat_notification(text):
     """返回 True（送达）、False（明确拒绝）或 None（结果不明）。"""
     text = text.rstrip()
@@ -579,13 +595,18 @@ def _post_wechat_notification(text):
     try:
         response = requests.post(WECHAT_WEBHOOK, json=data, timeout=10)
         response.raise_for_status()
-        result = response.json()
     except requests.RequestException as exc:
         # 请求异常文本可能包含带凭据的 URL。
         status = exc.response.status_code if exc.response is not None else None
         logger.error("企业微信通知请求失败 (%s, HTTP=%s)", type(exc).__name__, status)
-        if isinstance(exc, requests.ConnectTimeout) or (status is not None and 400 <= status < 500):
+        if _wechat_failed_before_send(exc) or (status is not None and 400 <= status < 500):
             return False
+        return None
+
+    try:
+        result = response.json()
+    except ValueError:
+        logger.error("企业微信通知返回无效 JSON")
         return None
 
     errcode = result.get("errcode") if isinstance(result, dict) else None
@@ -1372,9 +1393,14 @@ def send_third_report():
 _REPORT_DELIVERIES_KEY = '_report_deliveries'
 _report_delivery_pending_write = False
 _BTC_BOTTOM_DELIVERY_KEY = 'btc_bottom'
-_BTC_BOTTOM_START_MINUTE = 10 * 60 + 15
-_BTC_BOTTOM_RETRY_MINUTES = 10
 _btc_bottom_report_attempt = None
+
+
+def _report_delivery_dates():
+    deliveries = market_phase_states.get(_REPORT_DELIVERIES_KEY, {})
+    if not isinstance(deliveries, dict):
+        raise ValueError(f"市场阶段状态 {_REPORT_DELIVERIES_KEY} 应为对象，实际为 {type(deliveries).__name__}")
+    return deliveries
 
 
 def _run_due_report(now_tz, report_hours, grace_minutes):
@@ -1388,9 +1414,9 @@ def _run_due_report(now_tz, report_hours, grace_minutes):
     cur_date = now_tz.date().isoformat()
     if cur_hour not in report_hours:
         return False
-    if market_phase_states.get(_REPORT_DELIVERIES_KEY, {}).get(str(cur_hour)) == cur_date:
-        return False
     if cur_min < REPORT_MINUTE or cur_min > REPORT_MINUTE + grace_minutes:
+        return False
+    if _report_delivery_dates().get(str(cur_hour)) == cur_date:
         return False
 
     label, report_fn = report_hours[cur_hour]
@@ -1410,23 +1436,24 @@ def _run_due_report(now_tz, report_hours, grace_minutes):
 
 
 def _run_due_btc_bottom_report(now_tz):
-    """按北京时间从 10:15 起每十分钟检查一次，直到当天结束。"""
-    global _btc_bottom_report_attempt
+    """按北京时间和配置的检查间隔处理当天的 BTC 底部指标日报。"""
+    global _btc_bottom_report_attempt, _report_delivery_pending_write
     now_beijing = now_tz.astimezone(ZoneInfo("Asia/Shanghai"))
     minute = now_beijing.hour * 60 + now_beijing.minute
-    if minute < _BTC_BOTTOM_START_MINUTE or not WECHAT_WEBHOOK:
+    start_minute = BTC_BOTTOM_REPORT_HOUR * 60 + BTC_BOTTOM_REPORT_MINUTE
+    if minute < start_minute or not WECHAT_WEBHOOK:
         return False
 
     report_date = now_beijing.date()
     report_day = report_date.isoformat()
-    deliveries = market_phase_states.get(_REPORT_DELIVERIES_KEY, {})
-    if deliveries.get(_BTC_BOTTOM_DELIVERY_KEY) == report_day:
-        return False
-
-    slot = (report_date, (minute - _BTC_BOTTOM_START_MINUTE) // _BTC_BOTTOM_RETRY_MINUTES)
+    slot = (report_date, (minute - start_minute) // BTC_BOTTOM_REPORT_RETRY_MINUTES)
     if _btc_bottom_report_attempt is not None and slot <= _btc_bottom_report_attempt:
         return False
     _btc_bottom_report_attempt = slot
+
+    previous_day = _report_delivery_dates().get(_BTC_BOTTOM_DELIVERY_KEY)
+    if previous_day == report_day:
+        return False
 
     try:
         text = build_btc_bottom_report(report_date)
@@ -1436,22 +1463,31 @@ def _run_due_btc_bottom_report(now_tz):
 
     # Webhook 没有幂等键，先保存当天发送记录，防止回执丢失后重启重复投递。
     deliveries = market_phase_states.setdefault(_REPORT_DELIVERIES_KEY, {})
+    had_previous_day = _BTC_BOTTOM_DELIVERY_KEY in deliveries
     deliveries[_BTC_BOTTOM_DELIVERY_KEY] = report_day
-    if not save_market_phase_states(market_phase_states):
+    reservation_saved = save_market_phase_states(market_phase_states)
+    if reservation_saved:
+        result = _post_wechat_notification(text)
+        if result is True:
+            logger.info("BTC 底部指标日报 %s 已发送", report_day)
+            return True
+        if result is None:
+            logger.error("BTC 底部指标日报 %s 送达结果未知，保留当天发送记录", report_day)
+            return False
+
+    if had_previous_day:
+        deliveries[_BTC_BOTTOM_DELIVERY_KEY] = previous_day
+    else:
         del deliveries[_BTC_BOTTOM_DELIVERY_KEY]
+    if not reservation_saved:
         logger.warning("BTC 底部指标日报 %s 去重记录保存失败，下一时段重试", report_day)
         return False
 
-    result = _post_wechat_notification(text)
-    if result is False:
-        del deliveries[_BTC_BOTTOM_DELIVERY_KEY]
-        save_market_phase_states(market_phase_states)
-        logger.warning("BTC 底部指标日报 %s 未送达，下一时段重试", report_day)
-    elif result is None:
-        logger.error("BTC 底部指标日报 %s 送达结果未知，保留当天发送记录", report_day)
-    else:
-        logger.info("BTC 底部指标日报 %s 已发送", report_day)
-    return result is True
+    _report_delivery_pending_write = not save_market_phase_states(market_phase_states)
+    if _report_delivery_pending_write:
+        logger.error("BTC 底部指标日报 %s 去重记录回滚落盘失败，下次调度补写", report_day)
+    logger.warning("BTC 底部指标日报 %s 未送达，下一时段重试", report_day)
+    return False
 
 
 def main():
@@ -1471,6 +1507,10 @@ def main():
             SECOND_REPORT_HOUR, REPORT_MINUTE,
             THIRD_REPORT_HOUR, REPORT_MINUTE,
         )
+        logger.info(
+            "BTC 底部指标日报每天北京时间 %02d:%02d 开始检查，每 %d 分钟重试",
+            BTC_BOTTOM_REPORT_HOUR, BTC_BOTTOM_REPORT_MINUTE, BTC_BOTTOM_REPORT_RETRY_MINUTES,
+        )
         logger.info(f"趋势变化告警: {'已启用' if ENABLE_TREND_CHANGE_ALERT else '未启用'}")
         
         # 启动时立即执行一次
@@ -1487,10 +1527,16 @@ def main():
         REPORT_GRACE_MINUTES = max(10, int(MONITOR_INTERVAL))
 
         def _check_report_schedule():
-            """每分钟调用：目标小时内、今天还没发过，就补发报告。"""
+            """每分钟检查两个定时报告任务，单个任务失败时保留主循环。"""
             now = _report_now()
-            _run_due_report(now, _report_hours, REPORT_GRACE_MINUTES)
-            _run_due_btc_bottom_report(now)
+            try:
+                _run_due_report(now, _report_hours, REPORT_GRACE_MINUTES)
+            except Exception:
+                logger.exception("全市场趋势报告调度失败")
+            try:
+                _run_due_btc_bottom_report(now)
+            except Exception:
+                logger.exception("BTC 底部指标日报调度失败")
 
         # 先注册报告检查，run_pending 时优先于监控任务
         schedule.every(1).minutes.do(_check_report_schedule)

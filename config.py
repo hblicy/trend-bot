@@ -71,6 +71,11 @@ REPORT_MINUTE = 1
 # 报告时间所在的时区；运行时每分钟按此时区判断，不依赖机器本地时区
 REPORT_TIMEZONE = 'Asia/Shanghai'
 
+# BTC 底部指标日报以北京时间检查，每天最多送达一份。
+BTC_BOTTOM_REPORT_HOUR = 10
+BTC_BOTTOM_REPORT_MINUTE = 15
+BTC_BOTTOM_REPORT_RETRY_MINUTES = 10
+
 # 是否启用趋势变化告警
 ENABLE_TREND_CHANGE_ALERT = True
 

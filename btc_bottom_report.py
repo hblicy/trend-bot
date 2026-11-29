@@ -15,10 +15,13 @@ class BottomDataUnavailable(ValueError):
     """A required source is stale or has incomplete data for the report."""
 
 
-def _get_json(url, params):
-    response = requests.get(url, params=params, timeout=8)
+def _get_json(session, url, params):
+    response = session.get(url, params=params, timeout=8)
     response.raise_for_status()
-    return response.json()
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise BottomDataUnavailable(f"{url} 未返回有效 JSON") from exc
 
 
 def _single_record(payload, source):
@@ -38,9 +41,9 @@ def _number(raw, field, *, positive=False):
     return value
 
 
-def _closed_prices(interval, period_ms, latest_open_ms, cutoff_ms, *, limit, minimum):
-    rows = _get_json(f"{_BINANCE}/klines", {
-        "symbol": "BTCUSDT", "interval": interval, "limit": limit,
+def _closed_prices(session, interval, period_ms, latest_open_ms, cutoff_ms, *, limit, minimum):
+    rows = _get_json(session, f"{_BINANCE}/klines", {
+        "symbol": "BTCUSDT", "interval": interval, "limit": limit, "endTime": cutoff_ms - 1,
     })
     if not isinstance(rows, list):
         raise BottomDataUnavailable(f"Binance {interval} K 线响应无效")
@@ -64,11 +67,26 @@ def _closed_prices(interval, period_ms, latest_open_ms, cutoff_ms, *, limit, min
 
 def build_btc_bottom_report(report_date):
     """Build the Beijing-dated report using the preceding closed UTC day."""
+    with requests.Session() as session:
+        return _build_btc_bottom_report(session, report_date)
+
+
+def _bottom_signal_flags(fear_label, ahr999, spot, weekly_ma, mvrv, pi_fast, pi_slow):
+    return (
+        ("极度恐慌", fear_label == "Extreme Fear"),
+        ("AHR999 低于 0.45", ahr999 < 0.45),
+        ("现价不高于 200WMA", spot <= weekly_ma),
+        ("链上日收价不高于 Realized Price", mvrv <= 1),
+        ("Pi Cycle 快线不高于慢线", pi_fast <= pi_slow),
+    )
+
+
+def _build_btc_bottom_report(session, report_date):
     market_date = report_date - timedelta(days=1)
     cutoff = datetime.combine(report_date, time(), tzinfo=timezone.utc)
     cutoff_ms = int(cutoff.timestamp()) * 1000
     market_day = market_date.isoformat()
-    chain = _single_record(_get_json(_COIN_METRICS, {
+    chain = _single_record(_get_json(session, _COIN_METRICS, {
         "assets": "btc",
         "metrics": "CapMVRVCur,CapMrktCurUSD,SplyCur,AssetEODCompletionTime",
         "frequency": "1d",
@@ -85,7 +103,7 @@ def build_btc_bottom_report(report_date):
     supply = _number(chain.get("SplyCur"), "Coin Metrics 流通量", positive=True)
     realized_price = market_cap / mvrv / supply
 
-    fear = _single_record(_get_json(_FEAR_GREED, {"limit": 1}), "Alternative.me")
+    fear = _single_record(_get_json(session, _FEAR_GREED, {"limit": 1}), "Alternative.me")
     fear_timestamp = _number(fear.get("timestamp"), "恐慌贪婪指数时间", positive=True)
     if not cutoff.timestamp() <= fear_timestamp < cutoff.timestamp() + 86_400:
         raise BottomDataUnavailable(f"恐慌贪婪指数尚未更新到 {report_date}")
@@ -94,10 +112,10 @@ def build_btc_bottom_report(report_date):
     if not 0 <= fear_value <= 100 or not fear_value.is_integer() or not isinstance(fear_label, str) or not fear_label.strip():
         raise BottomDataUnavailable("恐慌贪婪指数或分类无效")
 
-    daily = _closed_prices("1d", _DAY_MS, cutoff_ms - _DAY_MS, cutoff_ms, limit=1000, minimum=471)
+    daily = _closed_prices(session, "1d", _DAY_MS, cutoff_ms - _DAY_MS, cutoff_ms, limit=1000, minimum=471)
     # Binance 周线在 UTC 周一开盘，取当前周之前最后一根已收盘周线。
     last_week_ms = cutoff_ms - (report_date.weekday() + 7) * _DAY_MS
-    weekly = _closed_prices("1w", 7 * _DAY_MS, last_week_ms, cutoff_ms, limit=201, minimum=200)
+    weekly = _closed_prices(session, "1w", 7 * _DAY_MS, last_week_ms, cutoff_ms, limit=201, minimum=200)
 
     coin_age = (market_date - datetime(2009, 1, 3).date()).days
     fitted_price = 10 ** (5.84 * log10(coin_age) - 17.01)
@@ -111,19 +129,13 @@ def build_btc_bottom_report(report_date):
     pi_gap = 1 - pi_slow / pi_fast
     weekly_ma = fmean(weekly[-200:])
 
-    ticker = _get_json(f"{_BINANCE}/ticker/24hr", {"symbol": "BTCUSDT"})
+    ticker = _get_json(session, f"{_BINANCE}/ticker/24hr", {"symbol": "BTCUSDT"})
     if not isinstance(ticker, dict):
         raise BottomDataUnavailable("Binance BTC/USDT 行情响应无效")
     spot = _number(ticker.get("lastPrice"), "BTC/USDT 现价", positive=True)
     change = _number(ticker.get("priceChangePercent"), "BTC/USDT 24h 涨跌幅")
     weekly_deviation = spot / weekly_ma - 1
-    flags = (
-        ("极度恐慌", fear_label == "Extreme Fear"),
-        ("AHR999 低于 0.45", ahr999 < 0.45),
-        ("现价不高于 200WMA", spot <= weekly_ma),
-        ("链上日收价不高于 Realized Price", mvrv <= 1),
-        ("Pi Cycle 快线不高于慢线", pi_fast <= pi_slow),
-    )
+    flags = _bottom_signal_flags(fear_label, ahr999, spot, weekly_ma, mvrv, pi_fast, pi_slow)
     checks = [f"{'✅' if matched else '❌'} {label}" for label, matched in flags]
 
     return "\n".join([
